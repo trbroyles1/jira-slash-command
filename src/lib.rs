@@ -4,8 +4,45 @@ use chrono::Utc;
 use serde::Serialize;
 use serde_json;
 use std::collections::HashMap;
-use std::error::Error;
 use zed_extension_api as zed;
+
+const ENV_JIRA_URL: &str = "JIRA_URL";
+const ENV_JIRA_USER: &str = "JIRA_USER";
+const ENV_JIRA_API_TOKEN: &str = "JIRA_API_TOKEN";
+const DEFAULT_ASSIGNEE: &str = "Unassigned";
+const COMMAND_NAME: &str = "jira";
+const JIRA_API_PATH: &str = "/rest/api/2/issue/";
+const JIRA_FIELDS: &str = "summary,description,issuetype,created,reporter,assignee,status,comment";
+
+#[derive(Debug)]
+pub enum JiraExtensionError {
+    ConfigError(String),
+    HttpError(String),
+    JsonParseError(String),
+    ApiError(String),
+    MissingField(String),
+}
+
+impl std::fmt::Display for JiraExtensionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConfigError(msg) => write!(f, "Configuration error: {}", msg),
+            Self::HttpError(msg) => write!(f, "HTTP request error: {}", msg),
+            Self::JsonParseError(msg) => write!(f, "JSON parsing error: {}", msg),
+            Self::ApiError(msg) => write!(f, "JIRA API error: {}", msg),
+            Self::MissingField(msg) => write!(f, "Missing field: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for JiraExtensionError {}
+
+// Conversion from other error types to JiraExtensionError
+impl From<serde_json::Error> for JiraExtensionError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::JsonParseError(err.to_string())
+    }
+}
 
 // Representation of a JIRA issue comment
 #[derive(Serialize, Debug)]
@@ -40,20 +77,26 @@ struct Config {
 }
 
 impl Config {
-    fn from_strings(
-        jira_url: String,
-        jira_username: String,
-        jira_api_token: String,
-    ) -> Result<Self, Box<dyn Error>> {
-        if jira_url.is_empty() {
-            return Err("jira_url not provided".into());
-        }
-        if jira_username.is_empty() {
-            return Err("jira_username not provided".into());
-        }
-        if jira_api_token.is_empty() {
-            return Err("jira_api_token not provided".into());
-        }
+    // Create config from environment variables in a worktree
+    fn from_worktree(worktree: &zed::Worktree) -> Result<Self, JiraExtensionError> {
+        let env_vars: HashMap<String, String> = worktree.shell_env().into_iter().collect();
+
+        let jira_url = env_vars
+            .get(ENV_JIRA_URL)
+            .ok_or_else(|| JiraExtensionError::ConfigError(format!("{} not set", ENV_JIRA_URL)))?
+            .clone();
+
+        let jira_username = env_vars
+            .get(ENV_JIRA_USER)
+            .ok_or_else(|| JiraExtensionError::ConfigError(format!("{} not set", ENV_JIRA_USER)))?
+            .clone();
+
+        let jira_api_token = env_vars
+            .get(ENV_JIRA_API_TOKEN)
+            .ok_or_else(|| {
+                JiraExtensionError::ConfigError(format!("{} not set", ENV_JIRA_API_TOKEN))
+            })?
+            .clone();
 
         Ok(Config {
             jira_url,
@@ -78,68 +121,96 @@ struct ErrorResponse {
 
 // Extension trait for serde_json::Value to make field extraction more idiomatic
 trait ValueExt {
+    fn as_string_opt(&self) -> Option<String>;
     fn as_string(&self) -> String;
     fn as_string_or(&self, default: &str) -> String;
+    fn get_nested_string_opt(&self, path: &[&str]) -> Option<String>;
     fn get_nested_string(&self, path: &[&str]) -> String;
 }
 
 impl ValueExt for serde_json::Value {
+    fn as_string_opt(&self) -> Option<String> {
+        self.as_str().map(String::from)
+    }
+
     fn as_string(&self) -> String {
-        self.as_str().unwrap_or_default().to_string()
+        self.as_string_opt().unwrap_or_default()
     }
 
     fn as_string_or(&self, default: &str) -> String {
-        self.as_str().unwrap_or(default).to_string()
+        self.as_string_opt().unwrap_or_else(|| default.to_string())
+    }
+
+    fn get_nested_string_opt(&self, path: &[&str]) -> Option<String> {
+        let mut current = self;
+        for &key in path {
+            current = match current.get(key) {
+                Some(value) => value,
+                None => return None,
+            }
+        }
+        current.as_string_opt()
     }
 
     fn get_nested_string(&self, path: &[&str]) -> String {
-        let mut current = self;
-        for &key in path {
-            match current.get(key) {
-                Some(value) => current = value,
-                None => return String::new(),
-            }
-        }
-        current.as_string()
+        self.get_nested_string_opt(path).unwrap_or_default()
     }
 }
 
 // Heavy lifting of fetching a JIRA issue
-fn fetch_jira_issue(issue_key: &str, config: &Config) -> Result<String, Box<dyn Error>> {
-    // Configure request
+fn fetch_jira_issue(issue_key: &str, config: &Config) -> Result<String, JiraExtensionError> {
+    // Set up and make request
     let url = format!(
-        "{}/rest/api/2/issue/{}?fields={fields}&expand=renderedFields",
+        "{}{}{}?fields={}&expand=renderedFields",
         config.base_url(),
+        JIRA_API_PATH,
         issue_key,
-        fields = "summary,description,issuetype,created,reporter,assignee,status,comment"
+        JIRA_FIELDS
     );
 
-    // Encode credentials
     let credentials = b64.encode(format!(
         "{}:{}",
         &config.jira_username, &config.jira_api_token
     ));
 
     let request = zed::http_client::HttpRequest::builder()
-        .method(zed_extension_api::http_client::HttpMethod::Get)
+        .method(zed::http_client::HttpMethod::Get)
         .url(&url)
         .header("Authorization", format!("Basic {}", credentials))
-        .build()?;
+        .build()
+        .map_err(|e| JiraExtensionError::HttpError(e.to_string()))?;
 
-    // Make the API request
-    let response = zed::http_client::fetch(&request)?;
+    let response =
+        zed::http_client::fetch(&request).map_err(|e| JiraExtensionError::HttpError(e.into()))?;
 
-    // Parse response
-    let data: serde_json::Value = serde_json::from_slice(response.body.as_slice())?;
-    let fields = &data["fields"];
+    // Parse and extract data from the response
+    let data: serde_json::Value = serde_json::from_slice(&response.body)?;
 
-    // Extract the assignee with functional approach
+    if let Some(errors) = data.get("errors") {
+        return Err(JiraExtensionError::ApiError(format!(
+            "JIRA returned error: {}",
+            errors.to_string()
+        )));
+    }
+
+    let fields = data
+        .get("fields")
+        .ok_or_else(|| JiraExtensionError::MissingField("fields".to_string()))?;
+
+    let issue = parse_issue_data(issue_key, fields)?;
+
+    serde_json::to_string_pretty(&issue).map_err(|e| e.into())
+}
+
+fn parse_issue_data(
+    issue_key: &str,
+    fields: &serde_json::Value,
+) -> Result<JiraIssue, JiraExtensionError> {
     let assignee = fields
         .get("assignee")
-        .and_then(|a| a.get("displayName").map(|n| n.as_string()))
-        .unwrap_or_else(|| "Unassigned".to_string());
+        .and_then(|a| a.get("displayName").and_then(|n| n.as_string_opt()))
+        .unwrap_or_else(|| DEFAULT_ASSIGNEE.to_string());
 
-    // Extract comments with more functional approach
     let comments = fields
         .get("comment")
         .and_then(|c| c.get("comments").and_then(|a| a.as_array()))
@@ -155,34 +226,38 @@ fn fetch_jira_issue(issue_key: &str, config: &Config) -> Result<String, Box<dyn 
         })
         .unwrap_or_default();
 
-    // Format issue data
-    let issue = JiraIssue {
+    Ok(JiraIssue {
         issue_key: issue_key.to_string(),
         issue_type: fields.get_nested_string(&["issuetype", "name"]),
-        summary: fields["summary"].as_string(),
-        description: fields["description"].as_string_or(""),
-        created_at: fields["created"].as_string(),
+        summary: fields
+            .get("summary")
+            .ok_or_else(|| JiraExtensionError::MissingField("summary".to_string()))?
+            .as_string(),
+        description: fields
+            .get("description")
+            .map_or_else(|| String::new(), |d| d.as_string_or("")),
+        created_at: fields
+            .get("created")
+            .ok_or_else(|| JiraExtensionError::MissingField("created".to_string()))?
+            .as_string(),
         reporter: fields.get_nested_string(&["reporter", "displayName"]),
         assignee,
         status: fields.get_nested_string(&["status", "name"]),
         comments,
-    };
-
-    Ok(serde_json::to_string_pretty(&issue)?)
+    })
 }
 
-// Format error response as JSON
 fn format_error_json(message: &str) -> String {
     let error = ErrorResponse {
-        error: message.to_string(),
-        details: None,
+        error: "Failed to fetch JIRA issue".to_string(),
+        details: Some(message.to_string()),
         timestamp: Utc::now().to_rfc3339(),
     };
 
     serde_json::to_string_pretty(&error).unwrap_or_else(|e| {
         format!(
-            "{{ \"error\": \"{}\", \"details\": \"Failed to serialize error: {}\" }}",
-            message, e
+            "{{ \"error\": \"Failed to fetch JIRA issue\", \"details\": \"Error serializing error response: {}\", \"message\": \"{}\" }}",
+            e, message
         )
     })
 }
@@ -202,25 +277,33 @@ impl zed::Extension for JiraSlashCommand {
         &self,
         command: zed::SlashCommand,
         args: Vec<String>,
-        _worktree: Option<&zed::Worktree>,
+        worktree: Option<&zed::Worktree>,
     ) -> zed::Result<zed::SlashCommandOutput, String> {
-        if command.name != "jira" {
+        // Validate command name
+        if command.name != COMMAND_NAME {
             return Err(format!("Unexpected command: {}", command.name));
         }
 
+        // Extract and validate issue key
         let issue_key = args
             .first()
-            .ok_or_else(|| "Please provide a JIRA issue key".to_string())?;
+            .ok_or_else(|| "Please provide a JIRA issue key".to_string())?
+            .trim();
 
-        let tree = _worktree.ok_or("missing worktree")?;
-        let env_vars: HashMap<String, String> = tree.shell_env().into_iter().collect();
-        let config = Config::from_strings(
-            env_vars["JIRA_URL"].to_owned(),
-            env_vars["JIRA_USER"].to_owned(),
-            env_vars["JIRA_API_TOKEN"].to_owned(),
-        )
-        .map_err(|e| format!("Configuration error: {}", e))?;
+        if issue_key.is_empty() {
+            return Err("JIRA issue key cannot be empty".to_string());
+        }
 
+        // Get worktree for configuration
+        let tree = worktree.ok_or("Missing worktree")?;
+
+        // Load configuration
+        let config = match Config::from_worktree(tree) {
+            Ok(config) => config,
+            Err(e) => return Err(e.to_string()),
+        };
+
+        // Fetch the JIRA issue
         match fetch_jira_issue(issue_key, &config) {
             Ok(json) => {
                 // Return the JSON as the output
