@@ -9,6 +9,7 @@ use zed_extension_api as zed;
 const ENV_JIRA_URL: &str = "JIRA_URL";
 const ENV_JIRA_USER: &str = "JIRA_USER";
 const ENV_JIRA_API_TOKEN: &str = "JIRA_API_TOKEN";
+const ENV_JIRA_AUTH_TYPE: &str = "JIRA_AUTH_TYPE";
 const DEFAULT_ASSIGNEE: &str = "Unassigned";
 const COMMAND_NAME: &str = "jira";
 const JIRA_API_PATH: &str = "/rest/api/2/issue/";
@@ -68,12 +69,29 @@ struct JiraIssue {
     comments: Vec<JiraComment>,
 }
 
+// Types of authentication schemes supported
+#[derive(Debug)]
+enum AuthType {
+    Basic,
+    Bearer,
+}
+
+impl std::fmt::Display for AuthType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthType::Basic => write!(f, "Basic"),
+            AuthType::Bearer => write!(f, "Bearer"),
+        }
+    }
+}
+
 // Container for JIRA connection parameters
 #[derive(Debug)]
 struct Config {
     jira_url: String,
     jira_username: String,
     jira_api_token: String,
+    jira_auth_type: AuthType,
 }
 
 impl Config {
@@ -98,10 +116,27 @@ impl Config {
             })?
             .clone();
 
+        let jira_auth_type = match env_vars
+            .get(ENV_JIRA_AUTH_TYPE)
+            .map(|s| s.to_lowercase())
+            .unwrap_or_else(|| "basic".to_string())
+            .as_str()
+        {
+            "basic" => AuthType::Basic,
+            "bearer" => AuthType::Bearer,
+            other => {
+                return Err(JiraExtensionError::ConfigError(format!(
+                    "Unsupported {}: {}",
+                    ENV_JIRA_AUTH_TYPE, other
+                )));
+            }
+        };
+
         Ok(Config {
             jira_url,
             jira_username,
             jira_api_token,
+            jira_auth_type,
         })
     }
 
@@ -168,15 +203,18 @@ fn fetch_jira_issue(issue_key: &str, config: &Config) -> Result<String, JiraExte
         JIRA_FIELDS
     );
 
-    let credentials = b64.encode(format!(
-        "{}:{}",
-        &config.jira_username, &config.jira_api_token
-    ));
+    let auth_header = match config.jira_auth_type {
+        AuthType::Basic => {
+            let credentials = format!("{}:{}", config.jira_username, config.jira_api_token);
+            format!("{} {}", config.jira_auth_type, b64.encode(credentials))
+        }
+        AuthType::Bearer => format!("{} {}", config.jira_auth_type, config.jira_api_token),
+    };
 
     let request = zed::http_client::HttpRequest::builder()
         .method(zed::http_client::HttpMethod::Get)
         .url(&url)
-        .header("Authorization", format!("Basic {}", credentials))
+        .header("Authorization", &auth_header)
         .build()
         .map_err(|e| JiraExtensionError::HttpError(e.to_string()))?;
 

@@ -38,6 +38,7 @@ This extension requires three environment variables to be set:
 | `JIRA_URL` | Base URL for your JIRA instance (e.g., `https://your-domain.atlassian.net`) |
 | `JIRA_USER` | Your JIRA username (typically your email address) |
 | `JIRA_API_TOKEN` | Your JIRA API token (create one in [Atlassian Account Settings](https://id.atlassian.com/manage-profile/security/api-tokens)) |
+| `JIRA_AUTH_TYPE` | **Optional.** Your JIRA authentication scheme. Defaults to `basic` for API tokens. Use `bearer` for Personal access tokens. |
 
 ## Usage
 
